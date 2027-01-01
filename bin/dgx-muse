@@ -1,0 +1,283 @@
+#!/usr/bin/python3 -I
+"""Serialize Muse switches on the DGX. A session owns a shared lock until SSH EOF."""
+import argparse
+import contextlib
+from datetime import datetime
+import fcntl
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import select
+import subprocess
+import sys
+import time
+
+
+LOCK_DIR = Path(f"/run/user/{os.getuid()}")
+BASE = Path.home() / "llm-benchmark/glimmer-comparison"
+INT4 = "muse-glimmer-1.5:30b"
+BF16 = INT4 + "-gguf-bf16"
+STARTUP_TIMEOUT = 1200
+NAME = "codex-muse-nvfp4"
+IMAGE = "vllm/vllm-openai@sha256:fe4b7680937b391c393e30c72324cb7cf16e1c2e8955d1989d52c5aee1aaa92f"
+REVISIONS = {
+    "nvfp4": "10be8b0abc62ea899ac715f7d9ad29517b203604",
+    "nvfp4-assistant": "29586efd3008f8df8f0c6fd573ec283e3cd85e43",
+}
+LABELS = {"io.codex.muse": "nvfp4", "io.codex.model": REVISIONS["nvfp4"],
+          "io.codex.draft": REVISIONS["nvfp4-assistant"]}
+PORTS = {"8000/tcp": [{"HostIp": "127.0.0.1", "HostPort": "18432"}]}
+ARGS = [
+    "/model", "--served-model-name", "glimmer", "--host", "0.0.0.0", "--port", "8000",
+    "--max-model-len", "262144", "--max-num-seqs", "1", "--gpu-memory-utilization", "0.48",
+    "--reasoning-parser", "muse_glimmer", "--no-enable-prefix-caching", "--kv-cache-dtype", "auto",
+    "--speculative-config", '{"method":"dflash","model":"/draft","num_speculative_tokens":15}',
+    "--enable-auto-tool-choice", "--tool-call-parser", "muse_glimmer",
+]
+
+
+class Error(Exception):
+    pass
+
+
+def run(*args):
+    result = subprocess.run(args, text=True, capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
+    if result.returncode:
+        raise Error(f"{' '.join(args[:2])}: {result.stderr.strip() or result.returncode}")
+    return result.stdout.strip()
+
+
+def get(path):
+    port = 11434 if path == "/api/ps" else 18432
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        connection.request("GET", path)
+        with connection.getresponse() as response:
+            if response.status != 200:
+                raise OSError(f"{path}: HTTP {response.status}")
+            if path != "/health":
+                return json.load(response)
+    finally:
+        connection.close()
+
+
+def loaded_models():
+    models = get("/api/ps")["models"]
+    if not isinstance(models, list) or not all(
+        isinstance(m, dict) and isinstance(m.get("name"), str) and m["name"]
+        and m.get("model", m["name"]) == m["name"] for m in models
+    ):
+        raise Error("Cannot identify Ollama models. Check ollama ps.")
+    # Ollama 0.40 starts llama-server before the model appears in /api/ps.
+    # After SSH EOF a pending load may outlive its reservation.
+    runners = sum(line.startswith("/usr/local/lib/ollama/llama-server ")
+                  for line in run("ps", "-eo", "args=").splitlines())
+    if runners > sum(m.get("runner") == "llamacpp" for m in models):
+        raise Error("Ollama is loading or unloading a model. Retry dgx-status shortly.")
+    return {m["name"] for m in models}
+
+
+def mounts():
+    for folder, revision in REVISIONS.items():
+        root = BASE / folder
+        if root.resolve() != root or (root / "revision.txt").read_text().strip() != revision:
+            raise Error(f"Unexpected model path or revision: {root}")
+    return {"/model": str(BASE / "nvfp4"), "/draft": str(BASE / "nvfp4-assistant")}
+
+
+def container():
+    # A failed Docker query must never look like an absent container.
+    cid = run("docker", "ps", "-aq", "--no-trunc", "--filter", f"name=^/{NAME}$")
+    listener = run("ss", "-H", "-ltn", "sport = :18432")
+    if not cid:
+        if listener:
+            raise Error("Unknown listener on 18432. Check ss -ltnp and docker ps.")
+        return None
+    if not re.fullmatch("[0-9a-f]{64}", cid):
+        raise Error(f"Ambiguous Docker identity for {NAME}")
+    info, = json.loads(run("docker", "inspect", "--type=container", cid))
+    config = info["Config"]
+    if not (
+        info["Id"] == cid and info["Name"] == "/" + NAME
+        and info["Image"] == IMAGE.split("@")[1] and config["Image"] == IMAGE
+        and LABELS.items() <= config["Labels"].items()
+        and config["Entrypoint"] == ["vllm", "serve"] and config["Cmd"] == ARGS
+        and len(info["Mounts"]) == 2
+        and {m["Destination"]: m["Source"] for m in info["Mounts"]
+             if m["Type"] == "bind" and m["RW"] is False} == mounts()
+        and info["HostConfig"]["NetworkMode"] == "bridge"
+        and info["HostConfig"]["PortBindings"] == PORTS
+        and info["NetworkSettings"]["Ports"] == PORTS
+        and info["State"]["Status"] == "running" and info["State"]["Running"]
+        and len(listener.splitlines()) == 1 and listener.split()[3] == "127.0.0.1:18432"
+    ):
+        raise Error(f"Unexpected configuration or state. Check docker inspect {cid} and docker logs {cid}.")
+    return cid
+
+
+def available_gib():
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) / 1024**2
+    raise Error("Cannot check available memory.")
+
+
+def require_memory(name, minimum):
+    free = available_gib()
+    if free < minimum:
+        raise Error(f"Only {free:.1f} GiB available. Need {minimum} GiB for {name}. Check dgx-status.")
+
+
+def check_int4():
+    # Preserve the ordinary Ollama route even if Docker is unavailable.
+    with lock("switch"):
+        if available_gib() < 36 and INT4 not in loaded_models():
+            require_memory("INT4", 36)
+
+
+def start():
+    # 0.48 of 121.7 GiB plus headroom for the host and startup.
+    require_memory("NVFP4", 68)
+    options = []
+    for key, value in LABELS.items():
+        options.extend(["--label", f"{key}={value}"])
+    for dest, source in mounts().items():
+        options.extend(["--mount", f"type=bind,src={source},dst={dest},readonly"])
+    print("Starting NVFP4 on DGX (first startup takes several minutes)...", file=sys.stderr)
+    return run("docker", "run", "-d", "--pull=never", "--rm", "--name", NAME, *options,
+               "--device", "nvidia.com/gpu=all", "--shm-size=6g", "-p", "127.0.0.1:18432:8000",
+               "-e", "HF_HUB_OFFLINE=1", "-e", "VLLM_NO_USAGE_STATS=1", IMAGE, *ARGS)
+
+
+@contextlib.contextmanager
+def lock(name, shared=False):
+    path = LOCK_DIR / f"dgx-muse-{name}.lock"
+    with path.open("a") as handle:
+        flags = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        if name != "switch":
+            flags |= fcntl.LOCK_NB
+        fcntl.flock(handle, flags)
+        yield
+
+
+def busy(mode):
+    try:
+        with lock(mode):
+            return False
+    except BlockingIOError:
+        return True
+
+
+@contextlib.contextmanager
+def reserve(mode):
+    # Only admission and stop are serialized. Other users can join a cold start.
+    with contextlib.ExitStack() as session:
+        with lock("switch"):
+            cid = container()
+            if mode == "bf16":
+                if cid or busy("nvfp4"):
+                    raise Error("Finish NVFP4 sessions, then run dgx-muse-stop --nvfp4.")
+                if not busy("bf16") and BF16 not in loaded_models():
+                    require_memory("BF16", 80)
+            else:
+                if busy("bf16") or BF16 in loaded_models():
+                    raise Error("Finish BF16 sessions, then run dgx-muse-stop --bf16.")
+                if not cid:
+                    if busy("nvfp4"):
+                        raise Error("NVFP4 disappeared. Close stale sessions and retry.")
+                    cid = start()
+            session.enter_context(lock(mode, shared=True))
+        yield cid
+
+
+def stop(mode):
+    with lock("switch"):
+        if busy(mode):
+            raise Error(f"{mode} is busy. Finish all managed sessions before stopping it.")
+        if mode == "bf16":
+            if BF16 in loaded_models():
+                run("ollama", "stop", BF16)
+        else:
+            cid = container()
+            if cid:
+                run("docker", "stop", cid)
+
+
+def startup_expired(cid):
+    timestamp = run("docker", "inspect", "--type=container", "--format", "{{.State.StartedAt}}", cid)
+    return time.time() - datetime.fromisoformat(timestamp).timestamp() >= STARTUP_TIMEOUT
+
+
+def ready(cid):
+    try:
+        get("/health")
+        models = get("/v1/models")["data"]
+    except (OSError, http.client.HTTPException) as exc:
+        if startup_expired(cid):
+            raise Error(f"NVFP4 is unhealthy. Check docker logs {cid}.") from exc
+        return False
+    if [model["id"] for model in models] != ["glimmer"]:
+        raise Error("Unexpected NVFP4 model. Check /v1/models.")
+    return True
+
+
+def disconnected(seconds):
+    return bool(select.select([sys.stdin], [], [], seconds)[0])
+
+
+def wait_ready(cid, timeout=STARTUP_TIMEOUT):
+    started = time.monotonic()
+    while True:
+        if container() != cid:
+            raise Error(f"NVFP4 exited or changed. Check docker ps -a and docker logs {cid}.")
+        if ready(cid):
+            return
+        elapsed = time.monotonic() - started
+        if elapsed >= timeout:
+            raise Error(f"NVFP4 startup timed out. Check docker logs {cid} and dgx-status.")
+        print(f"NVFP4 preparing ({elapsed:.0f}s). Check docker logs {cid[:12]}.", file=sys.stderr)
+        if disconnected(10):
+            raise Error("SSH disconnected during startup.")
+
+
+def status():
+    with lock("switch"):
+        cid = container()
+        state = "stopped" if not cid else "ready" if ready(cid) else "starting"
+        print("NVFP4:", state, "busy" if busy("nvfp4") else "idle")
+        print("BF16:", "busy" if busy("bf16") else "loaded" if BF16 in loaded_models() else "unloaded")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=("status", "session", "stop", "check-int4"))
+    parser.add_argument("mode", choices=("bf16", "nvfp4"), nargs="?")
+    args = parser.parse_args()
+    if (args.action in ("status", "check-int4")) != (args.mode is None):
+        parser.error("session and stop require a model. status and check-int4 take no arguments.")
+    os.environ["OLLAMA_HOST"] = "http://127.0.0.1:11434"
+    if args.action == "check-int4":
+        check_int4()
+    elif args.action == "status":
+        status()
+    elif args.action == "stop":
+        stop(args.mode)
+    else:
+        with reserve(args.mode) as cid:
+            if cid:
+                wait_ready(cid)
+            print("READY", flush=True)
+            # SSH stdin is a private pipe, never the user's terminal.
+            while not disconnected(15):
+                if cid and container() != cid:
+                    raise Error("NVFP4 exited or was replaced. Check dgx-status.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Error, OSError, http.client.HTTPException, subprocess.TimeoutExpired,
+            ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+        sys.exit(f"dgx-muse: error: {exc}")
